@@ -8,6 +8,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -619,7 +620,7 @@
       <div class="logo-icon">📄</div>
       <span class="logo-text">DocChat</span>
     </div>
-    <div class="logo-sub">AI-powered document assistant</div>
+    <div class="logo-sub">Powered by Groq · Free tier available</div>
   </div>
 
   <div class="upload-section">
@@ -655,9 +656,14 @@
       Chat
       <span id="activeDocName">— no document loaded</span>
     </div>
-    <div class="status-pill inactive" id="statusPill">
-      <div class="status-dot inactive" id="statusDot"></div>
-      <span id="statusText">No document</span>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button onclick="openKeyModal()" id="apiKeyBtn" style="padding:6px 14px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text-muted);font-size:12px;font-family:var(--font-main);cursor:pointer;display:flex;align-items:center;gap:6px;transition:all 0.15s;" onmouseover="this.style.borderColor='var(--accent)';this.style.color='var(--text)'" onmouseout="this.style.borderColor='var(--border)';this.style.color='var(--text-muted)'">
+        🔑 <span id="keyBtnLabel">Set API Key</span>
+      </button>
+      <div class="status-pill inactive" id="statusPill">
+        <div class="status-dot inactive" id="statusDot"></div>
+        <span id="statusText">No document</span>
+      </div>
     </div>
   </div>
 
@@ -689,7 +695,9 @@
 </main>
 
 <script>
-  const API_URL = 'https://api.anthropic.com/v1/messages';
+  const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+  const GROQ_MODEL = 'llama-3.3-70b-versatile';
+  let groqApiKey = '';
   let documents = [];
   let activeDocIndex = -1;
   let chatHistory = [];
@@ -723,8 +731,8 @@
 
     try {
       if (file.type === 'application/pdf') {
-        doc.content = await readPdfAsBase64(file);
-        doc.isPdf = true;
+        doc.content = await readPdfAsText(file);
+        doc.isPdf = false;
       } else if (isWordDoc(file)) {
         doc.content = await readDocxAsText(file);
         doc.isPdf = false;
@@ -777,6 +785,20 @@
       r.onerror = rej;
       r.readAsText(file);
     });
+  }
+
+  async function readPdfAsText(file) {
+    const pdfjsLib = window['pdfjs-dist/build/pdf'];
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    let fullText = '';
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      fullText += content.items.map(item => item.str).join(' ') + '\n\n';
+    }
+    return fullText;
   }
 
   function readPdfAsBase64(file) {
@@ -899,44 +921,46 @@
     document.getElementById('sendBtn').disabled = true;
 
     try {
+      if (!groqApiKey) {
+        removeTypingIndicator(loadingId);
+        showError('Please enter your Groq API key first (click the key icon in the header).');
+        isLoading = false;
+        document.getElementById('sendBtn').disabled = false;
+        return;
+      }
+
       const doc = activeDocIndex >= 0 ? documents[activeDocIndex] : null;
       const systemPrompt = doc
         ? `You are a helpful document assistant. The user has uploaded a document called "${doc.name}". Answer questions about it accurately and helpfully. When summarizing, be concise but comprehensive. Use markdown formatting in your responses.`
         : `You are a helpful AI assistant. Answer questions clearly and helpfully. Remind the user they can upload a document for more specific assistance.`;
 
-      let apiMessages = [];
+      let apiMessages = [{ role: 'system', content: systemPrompt }];
 
-      // rebuild from history (non-pdf)
+      // rebuild from history
       for (const h of chatHistory.slice(0, -1)) {
         apiMessages.push({ role: h.role === 'ai' ? 'assistant' : 'user', content: h.text });
       }
 
-      // last user message with doc context
-      if (doc && doc.content && !doc.isPdf) {
+      // last user message — inject doc content on first message
+      if (doc && doc.content) {
         if (chatHistory.length === 1) {
           apiMessages.push({ role: 'user', content: `Here is the document content:\n\n---\n${doc.content.substring(0, 50000)}\n---\n\n${text}` });
         } else {
           apiMessages.push({ role: 'user', content: text });
         }
-      } else if (doc && doc.content && doc.isPdf) {
-        apiMessages.push({
-          role: 'user',
-          content: [
-            { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: doc.content } },
-            { type: 'text', text: text }
-          ]
-        });
       } else {
         apiMessages.push({ role: 'user', content: text });
       }
 
-      const resp = await fetch(API_URL, {
+      const resp = await fetch(GROQ_API_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + groqApiKey
+        },
         body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
-          max_tokens: 1000,
-          system: systemPrompt,
+          model: GROQ_MODEL,
+          max_tokens: 1024,
           messages: apiMessages
         })
       });
@@ -949,7 +973,7 @@
       }
 
       const data = await resp.json();
-      const aiText = data.content.map(b => b.text || '').join('');
+      const aiText = data.choices?.[0]?.message?.content || '(no response)';
       addMessage('ai', aiText);
       chatHistory.push({ role: 'ai', text: aiText });
 
@@ -1080,6 +1104,46 @@
 
   document.getElementById('btnKeyPoints').addEventListener('click', () => {
     sendSuggestion('What are the key points, main ideas, and important takeaways from this document?');
+  });
+</script>
+<!-- API Key Modal -->
+<div id="keyModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:1000;align-items:center;justify-content:center;">
+  <div style="background:var(--surface);border:1px solid var(--border-hover);border-radius:var(--radius);padding:28px;width:420px;max-width:90vw;box-shadow:var(--shadow);">
+    <h3 style="font-family:var(--font-display);font-size:20px;color:var(--text);margin-bottom:6px;font-weight:400;">Groq API Key</h3>
+    <p style="font-size:13px;color:var(--text-muted);margin-bottom:20px;line-height:1.6;">
+      Get your free key at <a href="https://console.groq.com" target="_blank" style="color:var(--accent);text-decoration:none;">console.groq.com</a> → API Keys. Your key is stored only in memory and never sent anywhere except Groq.
+    </p>
+    <input type="password" id="apiKeyInput" placeholder="gsk_xxxxxxxxxxxxxxxxxxxx"
+      style="width:100%;padding:10px 14px;background:var(--panel);border:1px solid var(--border-hover);border-radius:var(--radius-sm);color:var(--text);font-family:var(--font-main);font-size:14px;outline:none;margin-bottom:16px;"
+      onkeydown="if(event.key==='Enter')saveKey()"
+    />
+    <div style="display:flex;gap:10px;justify-content:flex-end;">
+      <button onclick="closeKeyModal()" style="padding:9px 18px;background:transparent;border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text-muted);font-family:var(--font-main);font-size:13px;cursor:pointer;">Cancel</button>
+      <button onclick="saveKey()" style="padding:9px 18px;background:var(--accent);border:none;border-radius:var(--radius-sm);color:white;font-family:var(--font-main);font-size:13px;cursor:pointer;font-weight:500;">Save Key</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  function openKeyModal() {
+    document.getElementById('apiKeyInput').value = groqApiKey || '';
+    document.getElementById('keyModal').style.display = 'flex';
+    setTimeout(() => document.getElementById('apiKeyInput').focus(), 50);
+  }
+  function closeKeyModal() {
+    document.getElementById('keyModal').style.display = 'none';
+  }
+  function saveKey() {
+    const val = document.getElementById('apiKeyInput').value.trim();
+    if (!val) { alert('Please enter a valid API key.'); return; }
+    groqApiKey = val;
+    document.getElementById('keyBtnLabel').textContent = 'Key Set ✓';
+    document.getElementById('apiKeyBtn').style.color = 'var(--green)';
+    document.getElementById('apiKeyBtn').style.borderColor = 'var(--green)';
+    closeKeyModal();
+  }
+  document.getElementById('keyModal').addEventListener('click', function(e) {
+    if (e.target === this) closeKeyModal();
   });
 </script>
 </body>
